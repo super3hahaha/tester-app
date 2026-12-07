@@ -741,6 +741,17 @@ pub async fn stop_claude(state: State<'_, ClaudeState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn end_claude_session(state: State<'_, ClaudeState>) -> Result<(), String> {
+    if *state.running.lock().unwrap() {
+        return Err("生成任务仍在运行，请先停止任务".into());
+    }
+
+    *state.session_id.lock().unwrap() = None;
+    state.codex_dirs.lock().unwrap().clear();
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn get_claude_status(
     state: State<'_, ClaudeState>,
 ) -> Result<(bool, bool), String> {

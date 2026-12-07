@@ -101,6 +101,7 @@ const userInput = ref("");
 const pastedInputImages = ref<string[]>([]);
 const extraInfo = ref("");
 const sending = ref(false);
+const endingSession = ref(false);
 const logPanel = ref<HTMLElement | null>(null);
 const stopping = ref(false);
 const cancelRequested = ref(false);
@@ -479,6 +480,24 @@ async function handleSendInput() {
   }
 }
 
+async function handleEndSession() {
+  if (!hasSession.value || generating.value || endingSession.value) return;
+
+  endingSession.value = true;
+  error.value = "";
+  try {
+    await invoke("end_claude_session");
+    hasSession.value = false;
+    userInput.value = "";
+    pastedInputImages.value = [];
+    pushLog("会话已结束。", "info");
+  } catch (e: any) {
+    error.value = String(e);
+  } finally {
+    endingSession.value = false;
+  }
+}
+
 function handleInputKeydown(e: KeyboardEvent) {
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
     e.preventDefault();
@@ -792,13 +811,22 @@ watch(
             @keydown="handleInputKeydown"
             @paste="onInputPaste"
           ></textarea>
-          <button
-            class="send-btn"
-            :disabled="!canSendInput"
-            @click="handleSendInput"
-          >
-            {{ sending ? "Sending..." : "Send" }}
-          </button>
+          <div class="input-actions">
+            <button
+              class="end-session-btn"
+              :disabled="endingSession"
+              @click="handleEndSession"
+            >
+              {{ endingSession ? "Ending..." : "End" }}
+            </button>
+            <button
+              class="send-btn"
+              :disabled="!canSendInput"
+              @click="handleSendInput"
+            >
+              {{ sending ? "Sending..." : "Send" }}
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -1290,6 +1318,11 @@ h3 {
   display: flex;
   gap: 8px;
 }
+.input-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
 .input-chips {
   display: flex;
   flex-wrap: wrap;
@@ -1350,7 +1383,6 @@ h3 {
   border: none;
   border-radius: 6px;
   cursor: pointer;
-  align-self: flex-end;
   transition: background 0.15s;
 }
 .send-btn:hover:not(:disabled) {
@@ -1358,6 +1390,25 @@ h3 {
 }
 .send-btn:disabled {
   opacity: 0.4;
+  cursor: not-allowed;
+}
+.end-session-btn {
+  padding: 8px 18px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #c53030;
+  background: #fff5f5;
+  border: 1px solid #feb2b2;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.end-session-btn:hover:not(:disabled) {
+  background: #fed7d7;
+  border-color: #fc8181;
+}
+.end-session-btn:disabled {
+  opacity: 0.5;
   cursor: not-allowed;
 }
 .drive-panel {

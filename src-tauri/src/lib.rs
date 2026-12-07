@@ -76,6 +76,7 @@ pub fn run() {
             claude::send_claude_input,
             claude::get_claude_status,
             claude::stop_claude,
+            claude::end_claude_session,
             claude::get_claude_account,
             cli::get_codex_account,
             cli::get_codex_models,
