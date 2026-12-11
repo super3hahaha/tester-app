@@ -272,34 +272,69 @@ async function handleUploadToDrive() {
   }
 }
 
-// ── HTML 需求文档（本地导入）──────────────────────────────────────────────────
-// 需求文档从 Slides 改出 HTML 格式后新增的来源。与 Slides 并列、可共存：
-// 两者任选其一或同时给，都算「有需求来源」。
+// ── 本地需求文档（HTML / 图片）────────────────────────────────────────────────
+// 与 Google Slides 并列、可共存。HTML 走提取脚本；图片直接复用 Slides 导出后
+// 的图片管线交给模型读取，不能把图片塞进 htmlPath，否则后端会误跑 HTML 提取。
 const htmlPath = ref<string | null>(null);
+const requirementImagePaths = ref<string[]>([]);
 
-const htmlFileName = computed(() =>
-  htmlPath.value ? htmlPath.value.split(/[/\\]/).pop() || htmlPath.value : ""
+function localFileName(path: string): string {
+  return path.split(/[/\\]/).pop() || path;
+}
+
+const requirementFileSummary = computed(() => {
+  const parts: string[] = [];
+  if (htmlPath.value) parts.push(localFileName(htmlPath.value));
+  if (requirementImagePaths.value.length === 1) {
+    parts.push(localFileName(requirementImagePaths.value[0]));
+  } else if (requirementImagePaths.value.length > 1) {
+    parts.push(`${requirementImagePaths.value.length} images`);
+  }
+  return parts.join(" · ");
+});
+
+const requirementFileTitle = computed(() =>
+  [htmlPath.value, ...requirementImagePaths.value].filter(Boolean).join("\n")
 );
 
-async function pickHtmlFile() {
+async function pickRequirementFiles() {
   try {
     const selected = await open({
-      multiple: false,
-      filters: [{ name: "HTML 需求文档", extensions: ["html", "htm"] }],
+      multiple: true,
+      filters: [
+        {
+          name: "需求文档（HTML / 图片）",
+          extensions: ["html", "htm", "png", "jpg", "jpeg", "webp", "gif"],
+        },
+      ],
     });
     if (!selected) return;
-    htmlPath.value = Array.isArray(selected) ? selected[0] : selected;
+    const paths = Array.isArray(selected) ? selected : [selected];
+    const htmlFiles = paths.filter((path) => /\.html?$/i.test(path));
+    if (htmlFiles.length > 1) {
+      error.value = "一次生成仅支持导入 1 个 HTML 需求文档；图片可以多选。";
+      return;
+    }
+    htmlPath.value = htmlFiles[0] ?? null;
+    requirementImagePaths.value = paths.filter((path) =>
+      /\.(?:png|jpe?g|webp|gif)$/i.test(path)
+    );
+    error.value = "";
   } catch (e: any) {
     error.value = String(e);
   }
 }
 
-function clearHtmlFile() {
+function clearRequirementFiles() {
   htmlPath.value = null;
+  requirementImagePaths.value = [];
 }
 
 const canGenerate = computed(
-  () => props.slidesSelection.length > 0 || !!htmlPath.value
+  () =>
+    props.slidesSelection.length > 0 ||
+    !!htmlPath.value ||
+    requirementImagePaths.value.length > 0
 );
 
 const canSendInput = computed(
@@ -381,7 +416,12 @@ async function handleGenerate() {
       pushLog("[1/3] No Sheet selected — generating from requirements only", "info");
     }
 
-    const imgPaths: string[] = [];
+    // 本地导入图片与 Slides 导出图片走同一条后续链路。
+    const imgPaths: string[] = [...requirementImagePaths.value];
+    if (requirementImagePaths.value.length > 0) {
+      pushLog(`[2/3] Using ${requirementImagePaths.value.length} imported image(s)`, "info");
+      requirementImagePaths.value.forEach((p) => pushLog(`  -> ${p}`));
+    }
     for (let i = 0; i < props.slidesSelection.length; i++) {
       if (cancelRequested.value) throw new Error("__cancelled__");
       const slide = props.slidesSelection[i];
@@ -623,7 +663,7 @@ watch(
         <span v-else class="sel-empty">No sheet selected (optional)</span>
       </div>
 
-      <div class="sel-card" :class="{ empty: slidesSelection.length === 0 }">
+      <div class="sel-card slides-card" :class="{ empty: slidesSelection.length === 0 }">
         <span class="sel-title">Google Slides</span>
         <span v-if="slidesSelection.length > 0" class="sel-meta">
           <span v-for="s in slidesSelection" :key="s.id">{{ s.name }} · pages {{ s.pages.join(", ") }}</span>
@@ -631,15 +671,27 @@ watch(
         <span v-else class="sel-empty">No slides selected</span>
       </div>
 
-      <div class="sel-card html-card" :class="{ empty: !htmlPath }">
-        <span class="sel-title">HTML</span>
-        <span v-if="htmlPath" class="sel-meta html-meta" :title="htmlPath">{{ htmlFileName }}</span>
-        <span v-else class="sel-empty">No HTML selected</span>
+      <div
+        class="sel-card html-card"
+        :class="{ empty: !htmlPath && requirementImagePaths.length === 0 }"
+      >
+        <span class="sel-title">HTML / Images</span>
+        <span
+          v-if="htmlPath || requirementImagePaths.length > 0"
+          class="sel-meta html-meta"
+          :title="requirementFileTitle"
+        >{{ requirementFileSummary }}</span>
+        <span v-else class="sel-empty">No local file selected</span>
         <div class="html-actions">
-          <button class="html-btn" :disabled="generating" @click="pickHtmlFile">
-            {{ htmlPath ? "Change" : "Import" }}
+          <button class="html-btn" :disabled="generating" @click="pickRequirementFiles">
+            {{ htmlPath || requirementImagePaths.length > 0 ? "Change" : "Import" }}
           </button>
-          <button v-if="htmlPath" class="html-btn clear" :disabled="generating" @click="clearHtmlFile">
+          <button
+            v-if="htmlPath || requirementImagePaths.length > 0"
+            class="html-btn clear"
+            :disabled="generating"
+            @click="clearRequirementFiles"
+          >
             Clear
           </button>
         </div>
@@ -886,11 +938,16 @@ h3 {
   color: #bbb;
 }
 
+/* Slides 只展示名称/页码摘要，不需要和 Sheet 平分剩余宽度；收窄后把空间留给
+   本地文件卡片，避免它的空状态文案被挤成两行。 */
+.slides-card {
+  flex: 0 1 240px;
+}
+
 /* HTML 需求文档卡片：比 Sheet/Slides 卡窄，按钮贴右 */
 .html-card {
-  /* 300 而非 260：Change + Clear 比「更换 + 清除」宽，不放宽的话文件名只剩几十像素，
-     会被 ellipsis 截得只看得见开头。 */
-  flex: 0 1 300px;
+  /* 给标题、单行摘要和 Change/Clear 留出稳定空间。 */
+  flex: 0 1 340px;
 }
 .html-card:not(.empty) {
   border-color: #667eea;
@@ -906,6 +963,7 @@ h3 {
 .html-card .sel-empty,
 .html-card .sel-meta {
   line-height: 15px;
+  white-space: nowrap;
 }
 .html-actions {
   display: flex;

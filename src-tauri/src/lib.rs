@@ -10,6 +10,7 @@ mod json_repair;
 mod knowledge_base;
 mod manifest;
 mod mantis;
+mod taskflow;
 mod model_config;
 mod notify;
 mod prd_app;
@@ -158,6 +159,10 @@ pub fn run() {
             mantis::list_mantis_issues,
             mantis::get_mantis_issue,
             mantis::export_mantis_issues_xlsx,
+            taskflow::get_taskflow_config,
+            taskflow::save_taskflow_config,
+            taskflow::list_taskflow_issues,
+            taskflow::get_taskflow_issue,
             prd_risk::run_prd_risk_profiler,
             prd_risk::stop_prd_risk_profiler,
             knowledge_base::kb_list_skill_risk_docs,

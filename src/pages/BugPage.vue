@@ -5,9 +5,8 @@ import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import PrdImagePicker from "../components/PrdImagePicker.vue";
 
-// 通过 MantisBT REST API（Base URL + 个人 API Token）拉某个项目的 bug 列表，
-// 按关键字/版本号筛选后点开看详情，勾选后可一键调用 prd-risk-profiler skill
-// 生成风险画像（见文件下方「多选 + PRD 风险画像」一节）。
+// Bug 页同时支持 MantisBT 与公司中台 task_flow。两套后端都转换成下面的统一
+// IssueSummary / IssueDetail，筛选、多选、导出和风险画像只维护一套流程。
 //
 // 为什么没有「选版本」下拉框：Mantis 自带的 version/fixed_in_version 字段
 // 这边团队基本不用（实测常年是 null），版本号是手打在 summary 里的（如
@@ -32,6 +31,8 @@ interface IssueSummary {
   reporter: string;
   handler: string;
   updated_at: string;
+  project_id: number;
+  project: string;
 }
 interface MantisNote {
   id: number;
@@ -68,9 +69,11 @@ interface RiskLogLine {
   kind: string; // info | text | tool | error
 }
 type RiskPhase = "config" | "running" | "done" | "error";
+type BugSource = "mantis" | "taskflow";
 
-const LAST_PROJECT_KEY = "mantis-bug-last-project-v1";
-const ISSUES_CACHE_KEY = "mantis-bug-issues-cache-v1";
+const SOURCE_KEY = "bug-data-source-v1";
+const LAST_PROJECT_KEY = "bug-last-project-v2";
+const ISSUES_CACHE_KEY = "bug-issues-cache-v2";
 
 interface IssuesCacheEntry {
   issues: IssueSummary[];
@@ -91,12 +94,23 @@ function normalizeBase(url: string): string {
 
 const baseUrl = ref("");
 const apiToken = ref("");
-const configSaved = ref(false);
+const taskFlowBaseUrl = ref("https://console.drojian.dev");
+const taskFlowToken = ref("");
+const dataSource = ref<BugSource>("taskflow");
+const mantisConfigSaved = ref(false);
+const taskFlowConfigSaved = ref(false);
+const configSaved = computed(() =>
+  dataSource.value === "mantis" ? mantisConfigSaved.value : taskFlowConfigSaved.value
+);
 const configExpanded = ref(true);
 const configMsg = ref("");
 const configError = ref(false);
 
 const effectiveBaseUrl = computed(() => (baseUrl.value.trim() ? normalizeBase(baseUrl.value) : ""));
+const effectiveTaskFlowBaseUrl = computed(() => normalizeBase(taskFlowBaseUrl.value));
+const activeBaseUrl = computed(() =>
+  dataSource.value === "mantis" ? effectiveBaseUrl.value : effectiveTaskFlowBaseUrl.value
+);
 
 const projects = ref<MantisProject[]>([]);
 const selectedProjectId = ref<number | null>(null);
@@ -105,13 +119,22 @@ const loadingIssues = ref(false);
 const errorMsg = ref("");
 
 const allIssues = ref<IssueSummary[]>([]);
-const issuesCache = ref<Record<number, IssuesCacheEntry>>({});
+const taskFlowAllIssues = ref<IssueSummary[]>([]);
+const issuesCache = ref<Record<string, IssuesCacheEntry>>({});
 const cachedAt = ref<number | null>(null);
 const filterText = ref("");
 const filterInputRef = ref<HTMLInputElement | null>(null);
 const expandedId = ref<number | null>(null);
 const detailCache = ref<Record<number, IssueDetail>>({});
 const loadingDetailId = ref<number | null>(null);
+
+function cacheKey(projectId: number): string {
+  return `${dataSource.value}:${projectId}`;
+}
+
+function taskFlowAllCacheKey(): string {
+  return "taskflow:all";
+}
 
 // ── 多选 + PRD 风险画像 ────────────────────────────────────────────────────────
 const selectedIssueIds = ref<Set<number>>(new Set());
@@ -233,7 +256,8 @@ async function exportSelected() {
     const count = await invoke<number>("export_mantis_issues_xlsx", {
       issues: okDetails,
       path: savePath,
-      baseUrl: effectiveBaseUrl.value,
+      baseUrl: activeBaseUrl.value,
+      source: dataSource.value,
     });
     exportMsg.value =
       failCount > 0
@@ -354,11 +378,18 @@ function closeRiskModal() {
 async function ensureDetail(id: number, onError?: (msg: string) => void): Promise<IssueDetail | null> {
   if (detailCache.value[id]) return detailCache.value[id];
   try {
-    const detail = await invoke<IssueDetail>("get_mantis_issue", {
-      baseUrl: baseUrl.value.trim(),
-      apiToken: apiToken.value.trim(),
-      issueId: id,
-    });
+    const detail =
+      dataSource.value === "mantis"
+        ? await invoke<IssueDetail>("get_mantis_issue", {
+            baseUrl: baseUrl.value.trim(),
+            apiToken: apiToken.value.trim(),
+            issueId: id,
+          })
+        : await invoke<IssueDetail>("get_taskflow_issue", {
+            baseUrl: taskFlowBaseUrl.value.trim(),
+            bearerToken: taskFlowToken.value.trim(),
+            issueId: id,
+          });
     detailCache.value[id] = detail;
     return detail;
   } catch (e: any) {
@@ -487,7 +518,7 @@ function extractVersionTag(summary: string): string | null {
 const versionChips = computed(() => {
   const counts: Record<string, number> = {};
   for (const issue of allIssues.value) {
-    const tag = extractVersionTag(issue.summary);
+    const tag = issue.version.trim() || extractVersionTag(issue.summary);
     if (tag) counts[tag] = (counts[tag] || 0) + 1;
   }
   return Object.entries(counts)
@@ -523,16 +554,23 @@ const filteredIssues = computed(() => {
 
 onMounted(async () => {
   try {
-    const cfg = await invoke<{ base_url: string; api_token: string }>("get_mantis_config");
-    baseUrl.value = cfg.base_url || "";
-    apiToken.value = cfg.api_token || "";
-    configSaved.value = !!(cfg.base_url && cfg.api_token);
-    configExpanded.value = !configSaved.value;
+    const [mantisCfg, taskFlowCfg] = await Promise.all([
+      invoke<{ base_url: string; api_token: string }>("get_mantis_config"),
+      invoke<{ base_url: string; bearer_token: string }>("get_taskflow_config"),
+    ]);
+    baseUrl.value = mantisCfg.base_url || "";
+    apiToken.value = mantisCfg.api_token || "";
+    mantisConfigSaved.value = !!(mantisCfg.base_url && mantisCfg.api_token);
+    taskFlowBaseUrl.value = taskFlowCfg.base_url || "https://console.drojian.dev";
+    taskFlowToken.value = taskFlowCfg.bearer_token || "";
+    taskFlowConfigSaved.value = !!(taskFlowCfg.base_url && taskFlowCfg.bearer_token);
   } catch {}
 
   try {
-    const raw = localStorage.getItem(LAST_PROJECT_KEY);
-    if (raw) selectedProjectId.value = JSON.parse(raw);
+    const savedSource = localStorage.getItem(SOURCE_KEY);
+    if (savedSource === "mantis" || savedSource === "taskflow") dataSource.value = savedSource;
+    const savedProjects = JSON.parse(localStorage.getItem(LAST_PROJECT_KEY) || "{}");
+    selectedProjectId.value = savedProjects[dataSource.value] ?? null;
   } catch {}
 
   try {
@@ -540,11 +578,13 @@ onMounted(async () => {
     if (raw) issuesCache.value = JSON.parse(raw);
   } catch {}
 
-  if (selectedProjectId.value != null && issuesCache.value[selectedProjectId.value]) {
+  configExpanded.value = !configSaved.value;
+
+  if (selectedProjectId.value != null && issuesCache.value[cacheKey(selectedProjectId.value)]) {
     loadFromCache(selectedProjectId.value);
   }
 
-  if (configSaved.value) await loadProjects();
+  if (configSaved.value) await loadProjects(false);
 
   window.addEventListener("keydown", handleFilterShortcut);
 });
@@ -562,7 +602,7 @@ function handleFilterShortcut(e: KeyboardEvent) {
 }
 
 function loadFromCache(projectId: number) {
-  const entry = issuesCache.value[projectId];
+  const entry = issuesCache.value[cacheKey(projectId)];
   if (!entry) return;
   allIssues.value = entry.issues;
   cachedAt.value = entry.fetchedAt;
@@ -578,27 +618,57 @@ function formatCachedAt(ts: number): string {
   return new Date(ts).toLocaleString();
 }
 
-watch(selectedProjectId, () => {
+watch([dataSource, selectedProjectId], () => {
   try {
-    localStorage.setItem(LAST_PROJECT_KEY, JSON.stringify(selectedProjectId.value));
+    localStorage.setItem(SOURCE_KEY, dataSource.value);
+    const saved = JSON.parse(localStorage.getItem(LAST_PROJECT_KEY) || "{}");
+    saved[dataSource.value] = selectedProjectId.value;
+    localStorage.setItem(LAST_PROJECT_KEY, JSON.stringify(saved));
   } catch {}
 });
+
+async function switchSource() {
+  projects.value = [];
+  allIssues.value = [];
+  detailCache.value = {};
+  selectedIssueIds.value = new Set();
+  filterText.value = "";
+  expandedId.value = null;
+  cachedAt.value = null;
+  configMsg.value = "";
+  errorMsg.value = "";
+  try {
+    const saved = JSON.parse(localStorage.getItem(LAST_PROJECT_KEY) || "{}");
+    selectedProjectId.value = saved[dataSource.value] ?? null;
+  } catch {
+    selectedProjectId.value = null;
+  }
+  configExpanded.value = !configSaved.value;
+  if (selectedProjectId.value != null) loadFromCache(selectedProjectId.value);
+  if (configSaved.value) await loadProjects(false);
+}
 
 async function saveConfig() {
   configMsg.value = "";
   configError.value = false;
-  const url = baseUrl.value.trim();
-  const token = apiToken.value.trim();
+  const isMantis = dataSource.value === "mantis";
+  const url = (isMantis ? baseUrl.value : taskFlowBaseUrl.value).trim();
+  const token = (isMantis ? apiToken.value : taskFlowToken.value).trim();
   if (!url || !token) {
     configError.value = true;
-    configMsg.value = "Base URL 和 API Token 都要填";
+    configMsg.value = isMantis ? "Base URL 和 API Token 都要填" : "中台地址和 Bearer Token 都要填";
     return;
   }
   try {
-    await invoke("save_mantis_config", { config: { base_url: url, api_token: token } });
-    configSaved.value = true;
+    if (isMantis) {
+      await invoke("save_mantis_config", { config: { base_url: url, api_token: token } });
+      mantisConfigSaved.value = true;
+    } else {
+      await invoke("save_taskflow_config", { config: { base_url: url, bearer_token: token } });
+      taskFlowConfigSaved.value = true;
+    }
     configMsg.value = "已保存，正在测试连接…";
-    await loadProjects();
+    await loadProjects(true);
     if (errorMsg.value) {
       configError.value = true;
       configMsg.value = "已保存，但连接测试失败：" + errorMsg.value;
@@ -612,14 +682,38 @@ async function saveConfig() {
   }
 }
 
-async function loadProjects() {
+function deriveTaskFlowProjects(issues: IssueSummary[]): MantisProject[] {
+  const byId = new Map<number, string>();
+  for (const issue of issues) {
+    if (issue.project_id && issue.project) byId.set(issue.project_id, issue.project);
+  }
+  return Array.from(byId, ([id, name]) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+async function loadProjects(force = false) {
   loadingProjects.value = true;
   errorMsg.value = "";
   try {
-    projects.value = await invoke<MantisProject[]>("list_mantis_projects", {
-      baseUrl: baseUrl.value.trim(),
-      apiToken: apiToken.value.trim(),
-    });
+    if (dataSource.value === "mantis") {
+      projects.value = await invoke<MantisProject[]>("list_mantis_projects", {
+        baseUrl: baseUrl.value.trim(),
+        apiToken: apiToken.value.trim(),
+      });
+    } else {
+      const cached = issuesCache.value[taskFlowAllCacheKey()];
+      const issues = !force && cached
+        ? cached.issues
+        : await invoke<IssueSummary[]>("list_taskflow_issues", {
+            baseUrl: taskFlowBaseUrl.value.trim(),
+            bearerToken: taskFlowToken.value.trim(),
+          });
+      taskFlowAllIssues.value = issues;
+      projects.value = deriveTaskFlowProjects(issues);
+      if (!cached || force) {
+        issuesCache.value[taskFlowAllCacheKey()] = { issues, fetchedAt: Date.now() };
+        persistIssuesCache();
+      }
+    }
   } catch (e: any) {
     errorMsg.value = String(e);
     projects.value = [];
@@ -633,7 +727,13 @@ function onProjectChange() {
   expandedId.value = null;
   errorMsg.value = "";
   const pid = selectedProjectId.value;
-  if (pid != null && issuesCache.value[pid]) {
+  if (dataSource.value === "taskflow" && pid != null && taskFlowAllIssues.value.length > 0) {
+    const result = taskFlowAllIssues.value.filter((issue) => issue.project_id === pid);
+    allIssues.value = result;
+    cachedAt.value = issuesCache.value[taskFlowAllCacheKey()]?.fetchedAt || Date.now();
+    issuesCache.value[cacheKey(pid)] = { issues: result, fetchedAt: cachedAt.value };
+    persistIssuesCache();
+  } else if (pid != null && issuesCache.value[cacheKey(pid)]) {
     loadFromCache(pid);
   } else {
     allIssues.value = [];
@@ -641,7 +741,7 @@ function onProjectChange() {
   }
 }
 
-/** 拉一次 Mantis 全量 issue 并落 localStorage 缓存（按 project id 分开存）。
+/** 拉一次当前数据源的全量 issue 并落 localStorage 缓存（按数据源+项目分开存）。
  *  「拉取」和「刷新」是同一个函数——刷新就是重新拉一遍覆盖旧缓存。 */
 async function fetchIssues() {
   if (selectedProjectId.value == null) {
@@ -653,14 +753,26 @@ async function fetchIssues() {
   errorMsg.value = "";
   expandedId.value = null;
   try {
-    const result = await invoke<IssueSummary[]>("list_mantis_issues", {
-      baseUrl: baseUrl.value.trim(),
-      apiToken: apiToken.value.trim(),
-      projectId: pid,
-    });
+    let result: IssueSummary[];
+    if (dataSource.value === "mantis") {
+      result = await invoke<IssueSummary[]>("list_mantis_issues", {
+        baseUrl: baseUrl.value.trim(),
+        apiToken: apiToken.value.trim(),
+        projectId: pid,
+      });
+    } else {
+      const all = await invoke<IssueSummary[]>("list_taskflow_issues", {
+        baseUrl: taskFlowBaseUrl.value.trim(),
+        bearerToken: taskFlowToken.value.trim(),
+      });
+      taskFlowAllIssues.value = all;
+      projects.value = deriveTaskFlowProjects(all);
+      issuesCache.value[taskFlowAllCacheKey()] = { issues: all, fetchedAt: Date.now() };
+      result = all.filter((issue) => issue.project_id === pid);
+    }
     allIssues.value = result;
     cachedAt.value = Date.now();
-    issuesCache.value[pid] = { issues: result, fetchedAt: cachedAt.value };
+    issuesCache.value[cacheKey(pid)] = { issues: result, fetchedAt: cachedAt.value };
     persistIssuesCache();
   } catch (e: any) {
     errorMsg.value = String(e);
@@ -684,11 +796,11 @@ async function toggleExpand(issue: IssueSummary) {
   if (!detailCache.value[issue.id]) {
     loadingDetailId.value = issue.id;
     try {
-      const detail = await invoke<IssueDetail>("get_mantis_issue", {
-        baseUrl: baseUrl.value.trim(),
-        apiToken: apiToken.value.trim(),
-        issueId: issue.id,
-      });
+      const detail = await ensureDetail(issue.id, (msg) => (errorMsg.value = msg));
+      if (!detail) {
+        expandedId.value = null;
+        return;
+      }
       detailCache.value[issue.id] = detail;
     } catch (e: any) {
       errorMsg.value = String(e);
@@ -731,33 +843,60 @@ function formatForCopy(d: IssueDetail): string {
 <template>
   <div class="bug-page">
     <header class="page-header">
-      <h3>Bug 详情（MantisBT）</h3>
+      <h3>Bug 详情</h3>
       <p class="subtitle">
-        通过 MantisBT REST API + 个人 API Token 拉某个项目的 bug 列表，按关键字/版本号筛选后
-        点开看详情；勾选后可一键调用 prd-risk-profiler skill 生成风险画像。Token 在 Mantis「我的
-        账户 → API 令牌」页生成，权限对应你自己账号能看到的范围。
+        支持公司中台与 MantisBT。拉取项目 Bug 后可按版本/关键字筛选、查看详情、导出 xlsx，
+        或勾选后调用 prd-risk-profiler 生成风险画像。
       </p>
     </header>
 
+    <div class="source-tabs">
+      <button :class="{ active: dataSource === 'taskflow' }" @click="dataSource = 'taskflow'; switchSource()">
+        中台 Bug 管理
+      </button>
+      <button :class="{ active: dataSource === 'mantis' }" @click="dataSource = 'mantis'; switchSource()">
+        MantisBT
+      </button>
+    </div>
+
     <section class="config-card">
       <div class="config-head" @click="configExpanded = !configExpanded">
-        <span class="config-title">Mantis 连接配置</span>
+        <span class="config-title">{{ dataSource === "taskflow" ? "中台连接配置" : "Mantis 连接配置" }}</span>
         <span class="config-status" v-if="configSaved && !configExpanded">已配置 ✓</span>
         <span class="chevron" :class="{ open: configExpanded }">▾</span>
       </div>
       <div v-show="configExpanded" class="config-body">
-        <div class="form-row">
-          <label class="form-label">Base URL</label>
-          <input v-model="baseUrl" class="text-input" placeholder="https://bugs.example.com（只填到域名，不要带页面路径）" />
-        </div>
-        <div class="form-row effective-url-row" v-if="effectiveBaseUrl">
-          <label class="form-label"></label>
-          <span class="effective-url">实际会请求：{{ effectiveBaseUrl }}/api/rest/index.php/…</span>
-        </div>
-        <div class="form-row">
-          <label class="form-label">API Token</label>
-          <input v-model="apiToken" type="password" class="text-input" placeholder="个人 API 令牌" />
-        </div>
+        <template v-if="dataSource === 'taskflow'">
+          <div class="form-row">
+            <label class="form-label">中台地址</label>
+            <input v-model="taskFlowBaseUrl" class="text-input" placeholder="https://console.drojian.dev" />
+          </div>
+          <div class="form-row effective-url-row">
+            <label class="form-label"></label>
+            <span class="effective-url">只读接口：{{ effectiveTaskFlowBaseUrl }}/api/kpi/consoleAdmin/tm/bug/bug-manage/…</span>
+          </div>
+          <div class="form-row">
+            <label class="form-label">Bearer Token</label>
+            <input v-model="taskFlowToken" type="password" class="text-input" placeholder="从 Chrome Network 请求的 Authorization 中复制；可带或不带 Bearer 前缀" />
+          </div>
+          <div class="token-help">
+            Token 仅保存在本机 ~/.tester-app/taskflow-config.json；过期后重新粘贴即可，不需要导出权限。
+          </div>
+        </template>
+        <template v-else>
+          <div class="form-row">
+            <label class="form-label">Base URL</label>
+            <input v-model="baseUrl" class="text-input" placeholder="https://bugs.example.com（只填到域名，不要带页面路径）" />
+          </div>
+          <div class="form-row effective-url-row" v-if="effectiveBaseUrl">
+            <label class="form-label"></label>
+            <span class="effective-url">实际会请求：{{ effectiveBaseUrl }}/api/rest/index.php/…</span>
+          </div>
+          <div class="form-row">
+            <label class="form-label">API Token</label>
+            <input v-model="apiToken" type="password" class="text-input" placeholder="Mantis 个人 API 令牌" />
+          </div>
+        </template>
         <div class="form-foot">
           <button class="fetch-btn" @click="saveConfig">保存并测试连接</button>
         </div>
@@ -777,7 +916,7 @@ function formatForCopy(d: IssueDetail): string {
           <option :value="null">{{ loadingProjects ? "加载中…" : "选择项目" }}</option>
           <option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</option>
         </select>
-        <button class="icon-btn" title="刷新项目列表" @click="loadProjects">⟳</button>
+        <button class="icon-btn" title="刷新项目列表" @click="loadProjects(true)">⟳</button>
         <button class="fetch-btn" :disabled="selectedProjectId == null || loadingIssues" @click="fetchIssues">
           {{ loadingIssues ? "拉取中…" : allIssues.length > 0 ? "⟳ 刷新" : "拉取 Bug 列表" }}
         </button>
@@ -1052,6 +1191,24 @@ function formatForCopy(d: IssueDetail): string {
   color: #888;
   line-height: 1.5;
 }
+.source-tabs {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.source-tabs button {
+  padding: 6px 14px;
+  border: 1px solid #d9dce8;
+  border-radius: 16px;
+  background: white;
+  color: #667085;
+  cursor: pointer;
+}
+.source-tabs button.active {
+  border-color: #667eea;
+  background: #667eea;
+  color: white;
+}
 
 .banner {
   padding: 10px 14px;
@@ -1117,6 +1274,12 @@ function formatForCopy(d: IssueDetail): string {
   font-size: 11px;
   color: #a0aec0;
   word-break: break-all;
+}
+.token-help {
+  margin: -2px 0 8px 64px;
+  font-size: 11px;
+  color: #718096;
+  line-height: 1.5;
 }
 
 .picker-card {

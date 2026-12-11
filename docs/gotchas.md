@@ -1,5 +1,9 @@
 # Gotchas
 
+## 中台 Bug 的 Bearer Token 是短期凭证，不等同于 Mantis API Token
+
+`console.drojian.dev` 的 Bug 接口使用 `Authorization: Bearer <JWT>`，不是 Mantis 的裸 Token；tester-app 保存时会去掉用户可能一并粘贴的 `Bearer ` 前缀，请求时再统一补上。Token 会过期，401/403 应引导重新从 Chrome Network 复制，不能把它当长期密钥。不要要求用户复制完整 cURL：其中还会包含 `aisc` Cookie；接入只保存 Bearer Token。
+
 ## MainPage 子页用 v-show，组件不重新挂载
 
 `MainPage.vue` 的所有子页（Sheets/Generate/Compare/Review/BatchReply/Settings）都用 `v-show` 切换，**组件常驻挂载**，`onMounted` 只在 MainPage 首次挂载时跑一次。

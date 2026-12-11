@@ -1,5 +1,17 @@
 # 架构决策记录
 
+## 中台 Bug 复用现有统一 DTO，认证先用手动短期 Token（2026-12-10）
+
+- 新中台不是 MantisBT；只读列表和详情分别为 `/bug-manage/list`、`/bug-manage/info?id=`，认证使用短期 Bearer Token。用户只在项目结束时偶尔使用，因此先接受手动粘贴、过期再换，不引入浏览器扩展、Chrome Cookie 读取或完整 SSO。
+- 中台响应映射到已有 `MantisIssueSummary/MantisIssueDetail`，BugPage 后半段的筛选、多选、导出、风险画像保持单路径；类型名暂不重命名，避免无收益的大范围迁移。
+- 中台当前未确认独立项目清单接口，列表全量分页后从每条 `projects` 聚合项目；全量结果落本地缓存，选择项目只做前端过滤。代价是首次连接请求较多，但符合低频使用场景。
+- Token 落 `~/.tester-app/taskflow-config.json`，Unix 权限设为 `0600`；不保存用户曾贴到聊天里的 Cookie。401/403 直接提示重新复制 Token。
+
+## Generate 页本地图片复用 Slides 图片管线（2026-12-09）
+
+- 本地导入入口接受 1 个 HTML 或多张 `png/jpg/jpeg/webp/gif`，也允许 HTML 与图片同批选择。
+- 图片直接合入 `pptxPaths`，复用 prompt、模型图片参数、manifest 和反馈附件链路；只有 HTML 写入 `htmlPath` 并运行提取脚本，避免为本地图片另建后端协议。
+
 ## skill 优化的反馈回流走 Telegram bot，不走 GitHub/server
 
 - **场景**：用户（测试人员）不懂 Git；维护者（xxtester2026）一人优化 skill；前期只有几个用户。

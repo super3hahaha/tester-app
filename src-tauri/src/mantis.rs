@@ -162,6 +162,10 @@ pub struct MantisIssueSummary {
     pub reporter: String,
     pub handler: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub project_id: i64,
+    #[serde(default)]
+    pub project: String,
 }
 
 fn parse_issue_summary(issue: &Value) -> Option<MantisIssueSummary> {
@@ -177,6 +181,8 @@ fn parse_issue_summary(issue: &Value) -> Option<MantisIssueSummary> {
         reporter: user_name(issue.get("reporter")),
         handler: user_name(issue.get("handler")),
         updated_at: as_str(issue.get("updated_at")),
+        project_id: issue.get("project").and_then(|p| as_id(p.get("id"))).unwrap_or(0),
+        project: ref_name(issue.get("project")),
     })
 }
 
@@ -256,6 +262,7 @@ pub fn export_mantis_issues_xlsx(
     issues: Vec<MantisIssueDetail>,
     path: String,
     base_url: String,
+    source: Option<String>,
 ) -> Result<usize, String> {
     let mut wb = Workbook::new();
     let sheet = wb.add_worksheet();
@@ -324,8 +331,13 @@ pub fn export_mantis_issues_xlsx(
                 sheet.write(row, custom_col_start + i as u16, cf.value.as_str()).map_err(|e| e.to_string())?;
             }
         }
+        let issue_url = if source.as_deref() == Some("taskflow") {
+            format!("{}/task_flow/bug/index?bug_id={}&open_modal=1", base, issue.id)
+        } else {
+            format!("{}/view.php?id={}", base, issue.id)
+        };
         sheet
-            .write_url(row, link_col, format!("{}/view.php?id={}", base, issue.id).as_str())
+            .write_url(row, link_col, issue_url.as_str())
             .map_err(|e| e.to_string())?;
     }
 
